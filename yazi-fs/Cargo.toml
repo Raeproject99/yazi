@@ -30,6 +30,7 @@ data-encoding         = { workspace = true }
 dirs                  = { workspace = true }
 either                = { workspace = true }
 foldhash              = { workspace = true }
+globset               = { workspace = true }
 hashbrown             = { workspace = true }
 inventory             = { workspace = true }
 libc                  = { workspace = true }

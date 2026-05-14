@@ -4,7 +4,7 @@ use hashbrown::{HashMap, HashSet};
 use yazi_shared::{id::Id, path::{PathBufDyn, PathDyn, PathLike}};
 
 use super::{FilesSorter, Filter};
-use crate::{FILES_TICKET, SortBy, file::File};
+use crate::{Exclude, FILES_TICKET, SortBy, file::File};
 
 #[derive(Default)]
 pub struct Entries {
@@ -18,7 +18,9 @@ pub struct Entries {
 
 	sorter:      FilesSorter,
 	filter:      Option<Filter>,
-	show_hidden: bool,
+	show_hidden:   bool,
+	show_excluded: bool,
+	exclude:       Exclude,
 }
 
 impl Deref for Entries {
@@ -32,7 +34,9 @@ impl DerefMut for Entries {
 }
 
 impl Entries {
-	pub fn new(show_hidden: bool) -> Self { Self { show_hidden, ..Default::default() } }
+	pub fn new(show_hidden: bool, exclude: Exclude) -> Self {
+		Self { show_hidden, exclude, ..Default::default() }
+	}
 
 	pub fn update_full(&mut self, files: Vec<File>) {
 		self.ticket = FILES_TICKET.next();
@@ -171,13 +175,19 @@ impl Entries {
 		}
 
 		let (mut hidden, mut items) = if let Some(filter) = &self.filter {
-			files
-				.into_iter()
-				.partition(|(_, f)| (f.is_hidden() && !self.show_hidden) || !filter.matches(f.urn()))
+			files.into_iter().partition(|(_, f)| {
+				self.is_excluded(f)
+					|| (f.is_hidden() && !self.show_hidden)
+					|| !filter.matches(f.urn())
+			})
 		} else if self.show_hidden {
-			(HashMap::new(), files)
+			if self.exclude.is_empty() {
+				(HashMap::new(), files)
+			} else {
+				files.into_iter().partition(|(_, f)| self.is_excluded(f))
+			}
 		} else {
-			files.into_iter().partition(|(_, f)| f.is_hidden())
+			files.into_iter().partition(|(_, f)| f.is_hidden() || self.is_excluded(f))
 		};
 
 		if !items.is_empty() {
@@ -226,12 +236,25 @@ impl Entries {
 	fn split_files(&self, files: impl IntoIterator<Item = File>) -> (Vec<File>, Vec<File>) {
 		let files = files.into_iter().filter(|f| !f.key().is_empty());
 		if let Some(filter) = &self.filter {
-			files.partition(|f| (f.is_hidden() && !self.show_hidden) || !filter.matches(f.urn()))
+			files.partition(|f| {
+				self.is_excluded(f)
+					|| (f.is_hidden() && !self.show_hidden)
+					|| !filter.matches(f.urn())
+			})
 		} else if self.show_hidden {
-			(vec![], files.collect())
+			if self.exclude.is_empty() {
+				(vec![], files.collect())
+			} else {
+				files.partition(|f| self.is_excluded(f))
+			}
 		} else {
-			files.partition(|f| f.is_hidden())
+			files.partition(|f| f.is_hidden() || self.is_excluded(f))
 		}
+	}
+
+	#[inline]
+	fn is_excluded(&self, file: &File) -> bool {
+		!self.show_excluded && self.exclude.matches_file(file)
 	}
 }
 
@@ -302,5 +325,80 @@ impl Entries {
 		self.hidden.extend(hidden);
 		self.items.extend(items);
 		self.revision += (self.items.len() != len) as u64;
+	}
+
+	// --- Show excluded
+	pub fn set_show_excluded(&mut self, state: bool) {
+		if mem::replace(&mut self.show_excluded, state) == state {
+			return;
+		}
+
+		let len = self.items.len();
+		let take =
+			if self.show_excluded { mem::take(&mut self.hidden) } else { mem::take(&mut self.items) };
+		if take.is_empty() {
+			return;
+		}
+
+		let (hidden, items) = self.split_files(take);
+		self.hidden.extend(hidden);
+		self.items.extend(items);
+		self.revision += (self.items.len() != len) as u64;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{path::Path, sync::Arc};
+
+	use globset::{Glob, GlobSetBuilder};
+
+	use super::*;
+
+	fn file(path: &str) -> File { File::from_dummy(Path::new(path), None) }
+
+	fn exclude(names: &[&str], paths: &[&str]) -> Exclude {
+		let build = |patterns: &[&str]| {
+			let mut builder = GlobSetBuilder::new();
+			for pattern in patterns {
+				builder.add(Glob::new(pattern).unwrap());
+			}
+			Arc::new(builder.build().unwrap())
+		};
+		Exclude::new(build(names), build(paths))
+	}
+
+	fn names(entries: &Entries) -> Vec<String> {
+		entries.iter().filter_map(|file| file.name().map(|name| name.to_string_lossy().into())).collect()
+	}
+
+	#[test]
+	fn exclusion_is_independent_of_show_hidden() {
+		let mut entries = Entries::new(true, exclude(&[".DS_Store"], &[]));
+		entries.update_full(vec![file("/tmp/.DS_Store"), file("/tmp/.hidden"), file("/tmp/readme")]);
+
+		assert_eq!(names(&entries), [".hidden", "readme"]);
+	}
+
+	#[test]
+	fn excluded_action_reveals_excluded_entries() {
+		let mut entries = Entries::new(true, exclude(&["*.tmp"], &[]));
+		entries.update_full(vec![file("/tmp/cache.tmp"), file("/tmp/readme")]);
+
+		assert_eq!(names(&entries), ["readme"]);
+		entries.set_show_excluded(true);
+		assert_eq!(names(&entries), ["readme", "cache.tmp"]);
+	}
+
+	#[test]
+	fn path_globs_match_full_paths() {
+		let mut entries = Entries::new(true, exclude(&[], &["**/build/*.tmp"]));
+		entries.update_full(vec![
+			file("/project/build/cache.tmp"),
+			file("/project/src/notes.tmp"),
+			file("/project/build/result.bin"),
+		]);
+
+		assert_eq!(names(&entries), ["notes.tmp", "result.bin"]);
 	}
 }
